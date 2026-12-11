@@ -10,6 +10,7 @@ export default class SerialJS {
     onchange(s) { }
     onselect(name) { }
     onerror(e) { }
+    onavailability(available) { }
 
     // MARK: constructor
     constructor(params = {}) {
@@ -24,10 +25,11 @@ export default class SerialJS {
             auto_open: false,
             reconnect: 1000,
             forgetOtherPorts: true,
+            restoreOnInit: true,
         };
         this.cfg = { ...def, ...params };
 
-        this.restore().then(() => this.onselect(this.getName())).catch(e => this._error(e));
+        if (this.cfg.restoreOnInit) this.restore().then(() => this.onselect(this.getName())).catch(e => this._error(e));
         this.splitter = new StreamSplitter(this.cfg.eol);
         this.splitter.ontext = (t) => {
             try {
@@ -50,6 +52,14 @@ export default class SerialJS {
 
     opened() {
         return this._state == 'open';
+    }
+
+    active() {
+        return this._active;
+    }
+
+    available() {
+        return this._port?.connected ?? this._available;
     }
 
     selected() {
@@ -124,9 +134,9 @@ export default class SerialJS {
             // picker вызывается до закрытия, отмена сохраняет прежнее соединение
             const port = await navigator.serial.requestPort();
             if (port === this._port) return true;
-            await this.close();
+            if (!await this.close()) return false;
 
-            this._port = port;
+            this._setPort(port);
 
             if (this.cfg.forgetOtherPorts) {
                 try {
@@ -152,40 +162,74 @@ export default class SerialJS {
         return navigator.serial.getPorts();
     }
 
-    async restore() {
+    async abortWrite(reason = new Error('Serial write aborted')) {
+        this._sender.reset();
+        const writer = this.writer;
+        if (!writer) return true;
+
+        try {
+            await writer.abort(reason);
+            return true;
+        } catch (error) {
+            this._error(error);
+            return false;
+        }
+    }
+
+    async restore(info = null) {
         const previous = this._port;
         const ports = await this.getPorts();
+
+        if (info) {
+            const keys = ['usbVendorId', 'usbProductId', 'bluetoothServiceClassId']
+                .filter(key => info[key] !== undefined);
+            if (!keys.length) return false;
+            const matchesInfo = port => keys.every(key => port.getInfo()[key] === info[key]);
+
+            // незавершённое восстановление не должно перезаписать ручной выбор
+            if (this._port !== previous) return !!this._port && matchesInfo(this._port);
+            const matches = ports.filter(matchesInfo);
+            if (matches.length !== 1) return false;
+            if (this._port && (this._active || this._state !== 'closed')) return this._port === matches[0];
+
+            this._setPort(matches[0]);
+            return true;
+        }
 
         // незавершённое восстановление не должно перезаписать ручной выбор
         if (this._port !== previous) return this.selected();
         if (ports.includes(this._port)) return true;
+        if (this._port && (this._active || this._state !== 'closed')) return true;
 
-        this._port = this.cfg.forgetOtherPorts
+        this._setPort(this.cfg.forgetOtherPorts
             ? (ports[0] ?? null)
-            : (ports.length === 1 ? ports[0] : null);
+            : (ports.length === 1 ? ports[0] : null));
 
         return this.selected();
     }
 
     async forget() {
-        await this.close();
+        if (!await this.close()) return false;
         if (!this._port) return false;
 
         const port = this._port;
-        this._port = null;
+        this._setPort(null);
 
         try {
             await port.forget();
             this.onselect(this.getName());
             return true;
         } catch (e) {
-            this._port = port;
+            this._setPort(port);
             this._error(e);
             return false;
         }
     }
 
     async open() {
+        if (this._state === 'closing') return false;
+
+        this._active = true;
         if (this._retryTimer) {
             clearTimeout(this._retryTimer);
             this._retryTimer = null;
@@ -195,7 +239,7 @@ export default class SerialJS {
         if (this._openPromise) return this._openPromise;
         if (this._state !== 'closed') return false;
 
-        if (this.cfg.reconnect) this.retry = true;
+        this.retry = !!this.cfg.reconnect;
 
         const promise = this._connect();
         this._openPromise = promise;
@@ -221,6 +265,7 @@ export default class SerialJS {
             }
 
             await this._port.open(this._openOptions());
+            this._portOpen = true;
 
             if (this._state === 'closing') {
                 await this._cleanup();
@@ -247,7 +292,7 @@ export default class SerialJS {
             while (this._state === 'open') {
                 const { value, done } = await this.reader.read();
 
-                if (done) break;
+                if (done || this._state !== 'open') break;
 
                 if (value) {
                     try {
@@ -271,46 +316,56 @@ export default class SerialJS {
     }
 
     async _cleanup() {
+        this._cleanupFailed = false;
+        this._change('closing');
         this._sender.reset();
 
         try {
             if (this.reader) this.reader.releaseLock();
-        } catch (e) { }
-
-        try {
+            this.reader = null;
             if (this.writer) this.writer.releaseLock();
-        } catch (e) { }
+            this.writer = null;
 
-        this.reader = null;
-        this.writer = null;
-
-        try {
-            if (this._port) await this._port.close();
-        } catch (e) { }
+            if (this._portOpen) {
+                await this._port.close();
+                this._portOpen = false;
+            }
+        } catch (e) {
+            this._cleanupFailed = true;
+            this._error(e);
+            this._scheduleReconnect();
+            return false;
+        }
 
         this._change('closed');
+        this._scheduleReconnect();
+        return true;
+    }
 
-        if (this.retry && this.cfg.reconnect && !this._retryTimer) {
-            this._retryTimer = setTimeout(() => {
-                this._retryTimer = null;
-                if (this.retry) void this.open();
-            }, this.cfg.reconnect);
-        }
+    _scheduleReconnect() {
+        if (!this.retry || !this.cfg.reconnect || this._retryTimer) return;
+        this._retryTimer = setTimeout(() => {
+            this._retryTimer = null;
+            if (!this.retry) return;
+            if (this._cleanupFailed) void this._cleanup();
+            else void this.open();
+        }, this.cfg.reconnect);
     }
 
     async close() {
+        this._active = false;
         this.retry = false;
         clearTimeout(this._retryTimer);
         this._retryTimer = null;
 
         this._sender.reset();
-        await this._close();
-        return true;
+        return this._close();
     }
+
     async _close() {
         switch (this._state) {
             case 'closed':
-                return;
+                return true;
 
             case 'opening':
                 this._change('closing');
@@ -318,26 +373,25 @@ export default class SerialJS {
 
             case 'open':
                 this._change('closing');
+                if (this.reader) void this.reader.cancel().catch(e => this._error(e));
+                break;
 
-                if (this.reader) {
-                    try {
-                        await this.reader.cancel();
-                    } catch (e) { }
-                }
-
+            case 'closing':
+                if (this._cleanupFailed) void this._cleanup();
                 break;
         }
 
         let i = 0;
         while (this._state === 'closing') {
+            if (this._cleanupFailed) return false;
             await sleep(10);
 
-            if (++i > 200) {
+            if (++i > 200 && this._state === 'closing') {
                 this._error('Close timeout');
-                this._change('closed');
-                break;
+                return false;
             }
         }
+        return this._state === 'closed';
     }
 
     async sendText(text) {
@@ -345,27 +399,49 @@ export default class SerialJS {
     }
 
     async sendBin(data) {
-        if (!this.opened() || !this.writer) return false;
+        const writer = this.writer;
+        if (!this.opened() || !writer) return false;
 
         try {
             return await this._sender.run(async () => {
-                if (!this.opened() || !this.writer) return false;
-                await this.writer.write(data);
-                return true;
+                if (!this.opened() || this.writer !== writer) return false;
+                await writer.write(data);
+                return this.opened() && this.writer === writer;
             });
         } catch (e) {
-            if (this.opened()) this._error(e);
+            if (this.opened() && this.writer === writer) this._error(e);
             return false;
         }
     }
 
     // MARK: private
     _port = null;
+    _portOpen = false;
+    _active = false;
+    _available = false;
+    _cleanupFailed = false;
+    retry = false;
     _decoder = new TextDecoder();
     _sender = new SerialExecutor();
     _state = 'closed';
     _retryTimer = null;
     _openPromise = null;
+
+    _setPort(port) {
+        if (this._port === port) return;
+        this._port?.removeEventListener?.('connect', this._availability_h);
+        this._port?.removeEventListener?.('disconnect', this._availability_h);
+        this._port = port;
+        this._available = port?.connected ?? !!port;
+        port?.addEventListener?.('connect', this._availability_h);
+        port?.addEventListener?.('disconnect', this._availability_h);
+    }
+
+    _availability_h = e => {
+        if (e.target !== this._port) return;
+        this._available = e.type === 'connect';
+        this.onavailability(this.available());
+    };
 
     _openOptions() {
         return {
